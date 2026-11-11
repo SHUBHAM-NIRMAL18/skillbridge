@@ -12,7 +12,7 @@ from django.contrib import messages
 from formtools.wizard.views import SessionWizardView
 from django.core.paginator import Paginator, EmptyPage, PageNotAnInteger
 from django.db.models import Q, Count, F
-from django.http import HttpResponseForbidden, JsonResponse
+from django.http import HttpResponseForbidden, JsonResponse, HttpResponse
 from skillbridge.ratelimit import ratelimit_endpoint
 from django.template.loader import render_to_string
 from django.conf import settings
@@ -311,13 +311,90 @@ def company_dashboard(request):
 
     metrics["upcoming_interviews"] = len(upcoming_interviews)
 
-    # AI Talent Match Recommendations across active postings
+    # Urgent Action Center ("Needs Your Attention")
+    now = timezone.now()
+    five_days_ago = now - timezone.timedelta(days=5)
+
+    waiting_review_count = apps_qs.filter(
+        status__in=["applied", "under_review"],
+        applied_at__lte=five_days_ago
+    ).count()
+
+    reschedule_requests_count = 0
+    try:
+        from applications.models import Interview
+        reschedule_requests_count = Interview.objects.filter(
+            company=company,
+            status="reschedule_requested"
+        ).count()
+    except Exception:
+        reschedule_requests_count = 0
+
+    expiring_offers_count = 0
+    try:
+        from applications.models import OfferLetter
+        expiring_offers_count = OfferLetter.objects.filter(
+            company=company,
+            status="pending",
+            expiration_date__lte=today + timezone.timedelta(days=2),
+            expiration_date__gte=today
+        ).count()
+    except Exception:
+        expiring_offers_count = 0
+
+    urgent_alerts = []
+    if waiting_review_count > 0:
+        urgent_alerts.append({
+            "key": "review_backlog",
+            "type": "warning",
+            "icon": "bi-exclamation-triangle-fill",
+            "title": f"{waiting_review_count} candidate{'' if waiting_review_count == 1 else 's'} waiting for review > 5 days",
+            "description": "Screen pending applicants to keep candidate engagement high.",
+            "action_url": reverse("company:applicants_new"),
+            "action_label": "Review Applicants",
+            "count": waiting_review_count,
+            "badge_color": "warning",
+        })
+    if reschedule_requests_count > 0:
+        urgent_alerts.append({
+            "key": "reschedule_requests",
+            "type": "danger",
+            "icon": "bi-clock-history",
+            "title": f"{reschedule_requests_count} candidate requested interview reschedule",
+            "description": "Candidate provided alternate availability notes.",
+            "action_url": reverse("company:interviews"),
+            "action_label": "Manage Schedule",
+            "count": reschedule_requests_count,
+            "badge_color": "danger",
+        })
+    if expiring_offers_count > 0:
+        urgent_alerts.append({
+            "key": "expiring_offers",
+            "type": "danger",
+            "icon": "bi-hourglass-split",
+            "title": f"{expiring_offers_count} offer letter{'' if expiring_offers_count == 1 else 's'} expiring soon",
+            "description": "Candidate acceptance window closing in ≤ 48 hours.",
+            "action_url": reverse("company:applicants_all"),
+            "action_label": "Check Offers",
+            "count": expiring_offers_count,
+            "badge_color": "danger",
+        })
+
+    # Active postings list for Carousel filter tabs
+    active_postings_list = []
+    for j in jobs_qs.filter(is_active=True, application_deadline__gte=today):
+        active_postings_list.append({"id": j.id, "title": j.title, "type": "job", "full_type": "Job"})
+    for i in interns_qs.filter(is_active=True, application_deadline__gte=today):
+        active_postings_list.append({"id": i.id, "title": i.title, "type": "intern", "full_type": "Internship"})
+
+    # AI Talent Match Recommendations across active postings (Carousel Feed)
     recommended_candidates = []
     active_postings_count = active_jobs + active_interns
     try:
         from recommendations.simple_hybrid import recommend_candidates_for_job
-        # Fetch up to 3 active jobs and 3 active internships to source from
-        sample_postings = list(jobs_qs.filter(is_active=True, application_deadline__gte=today)[:3]) +                           list(interns_qs.filter(is_active=True, application_deadline__gte=today)[:3])
+        # Source up to 12 top matched candidates across active postings
+        sample_postings = list(jobs_qs.filter(is_active=True, application_deadline__gte=today)[:5]) + \
+                          list(interns_qs.filter(is_active=True, application_deadline__gte=today)[:5])
         
         seen_cand_ids = set()
         for post in sample_postings:
@@ -329,13 +406,13 @@ def company_dashboard(request):
                 applied_cand_ids = set(Application.objects.filter(internship_post=post).values_list("candidate_id", flat=True))
                 p_type = "Internship"
             
-            raw_recs = recommend_candidates_for_job(post, limit=8)
+            raw_recs = recommend_candidates_for_job(post, limit=10)
             for r in raw_recs:
                 if r.obj_id not in applied_cand_ids and r.obj_id not in seen_cand_ids:
                     cand_prof = Profile.objects.filter(id=r.obj_id).select_related("user").first()
                     if cand_prof:
                         seen_cand_ids.add(r.obj_id)
-                        clean_why = r.why.replace("�", "•").replace("", "•") if r.why else ""
+                        clean_why = r.why.replace("\ufffd", "•").replace("", "•") if r.why else ""
                         recommended_candidates.append({
                             "profile": cand_prof,
                             "posting": post,
@@ -346,9 +423,9 @@ def company_dashboard(request):
                             "matched_skills": r.matched_skills[:4],
                             "missing_skills": r.missing_skills[:3],
                         })
-                        if len(recommended_candidates) >= 6:
+                        if len(recommended_candidates) >= 12:
                             break
-            if len(recommended_candidates) >= 6:
+            if len(recommended_candidates) >= 12:
                 break
     except Exception:
         recommended_candidates = []
@@ -366,6 +443,11 @@ def company_dashboard(request):
         "upcoming_interviews": upcoming_interviews,
         "recommended_candidates": recommended_candidates,
         "active_postings_count": active_postings_count,
+        "active_postings_list": active_postings_list,
+        "urgent_alerts": urgent_alerts,
+        "waiting_review_count": waiting_review_count,
+        "reschedule_requests_count": reschedule_requests_count,
+        "expiring_offers_count": expiring_offers_count,
         "recent_activities": recent_activities,
         "expiring_soon": expiring_soon,
     }
@@ -1341,3 +1423,63 @@ def company_inbox(request):
         "search_query": search_query,
     })
 
+
+
+import csv
+
+@login_required(login_url="accounts:login")
+def export_applicants_csv(request):
+    """
+    Exports all candidate applications for this company as a downloadable CSV.
+    """
+    if getattr(request.user, "role", None) != getattr(request.user, "ROLE_COMPANY", "company") or not hasattr(request.user, "company_profile"):
+        return HttpResponseForbidden("Company account required.")
+
+    company = request.user.company_profile
+    apps = (
+        Application.objects
+        .select_related("candidate__user", "job_post", "internship_post")
+        .filter(company=company)
+        .order_by("-applied_at")
+    )
+
+    filename = f"skillbridge-applicants-{company.slug or 'export'}-{timezone.localdate()}.csv"
+    response = HttpResponse(content_type="text/csv; charset=utf-8")
+    response["Content-Disposition"] = f'attachment; filename="{filename}"'
+
+    writer = csv.writer(response)
+    writer.writerow([
+        "Candidate Name",
+        "Email",
+        "Phone",
+        "Designation",
+        "Location",
+        "Target Position",
+        "Opportunity Type",
+        "Application Status",
+        "Applied Date",
+        "Skills",
+    ])
+
+    for a in apps:
+        cand = a.candidate
+        cand_name = f"{cand.first_name} {cand.last_name}".strip() or getattr(cand.user, "username", "Candidate")
+        post_title = a.target_title
+        post_type = "Job" if a.job_post_id else "Internship"
+        skills_str = ", ".join(cand.skills_list) if cand else ""
+        applied_str = a.applied_at.strftime("%Y-%m-%d %H:%M") if a.applied_at else ""
+
+        writer.writerow([
+            cand_name,
+            cand.email or (cand.user.email if cand.user else ""),
+            cand.phone_number or "",
+            cand.designation or "",
+            f"{cand.city or ''}, {cand.get_province_display() or ''}".strip(", "),
+            post_title,
+            post_type,
+            a.get_status_display(),
+            applied_str,
+            skills_str,
+        ])
+
+    return response
