@@ -1012,6 +1012,14 @@
 </style>
 
 <script>
+/**
+ * Dashboard Client Operations:
+ * 1. Horizontal Carousel Arrow Navigation: Handles smooth scroll snapping across candidate cards.
+ * 2. Active Role Filter Tabs: Filters visible carousel cards based on posting key without page reloads.
+ * 3. Candidate Quick View Offcanvas: Fetches dynamic partial HTML snapshot for selected candidate.
+ * 4. 1-Click Opportunity Invites: Dispatches invitation via AJAX with live button state & toast feedback.
+ * 5. Quickview Modal Form: Handles custom recruiter notes and opportunity selection.
+ */
 document.addEventListener("DOMContentLoaded", function() {
   const quickviewDrawerEl = document.getElementById("candidateQuickviewDrawer");
   const quickviewDrawer = quickviewDrawerEl && window.bootstrap ? new bootstrap.Offcanvas(quickviewDrawerEl) : null;
