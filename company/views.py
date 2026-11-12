@@ -113,7 +113,19 @@ def company_onboarding(request):
 
 @login_required
 def company_dashboard(request):
-    # guards
+    """
+    Main executive command center for recruiter operations.
+    Aggregates:
+      1. KPI Metrics: Active jobs, total applicants, shortlisted, interviews, views.
+      2. Conversion Funnel: Stage-to-stage conversion (Applied -> Shortlist -> Interview -> Offer/Hire).
+      3. Urgent Action Center: Real-time detection of candidate bottlenecks (>5d review, reschedule requests, expiring offers).
+      4. Upcoming Interviews: Relative time countdown (Today, Tomorrow), RSVP status, video links.
+      5. AI Talent Recommendations: Proactive sourcing feed matching candidate profiles against active openings.
+      6. Recent Applications Stream: Latest candidate submissions with natural timestamps.
+    """
+    # -------------------------------------------------------------------------
+    # 1. Authorization & Onboarding Guards
+    # -------------------------------------------------------------------------
     if getattr(request.user, "role", None) != getattr(request.user, "ROLE_COMPANY", "company"):
         return redirect('accounts:login')
     if not getattr(request.user, "has_completed_onboarding", False) or not hasattr(request.user, "company_profile"):
@@ -182,7 +194,10 @@ def company_dashboard(request):
         "credits": getattr(company, "credits_balance", 0) or 0,
     }
 
-    # Pipeline funnel stats with conversion rates and percentages
+    # -------------------------------------------------------------------------
+    # 2. Pipeline Funnel Conversion Rates (Throughput Velocity)
+    # -------------------------------------------------------------------------
+    # Computes step-to-step drop-off and overall application-to-hire conversion rate.
     shortlist_rate = round((shortlisted / total_applicants * 100), 1) if total_applicants > 0 else 0
     interview_rate = round((interview_stage_count / shortlisted * 100), 1) if shortlisted > 0 else 0
     offer_rate = round((offered_count / interview_stage_count * 100), 1) if interview_stage_count > 0 else 0
@@ -311,7 +326,13 @@ def company_dashboard(request):
 
     metrics["upcoming_interviews"] = len(upcoming_interviews)
 
-    # Urgent Action Center ("Needs Your Attention")
+    # -------------------------------------------------------------------------
+    # 3. Urgent Action Center Heuristics (Bottleneck Detection)
+    # -------------------------------------------------------------------------
+    # Automatically surfaces high-priority operational items that block candidates:
+    #   - Applicants awaiting initial screening for > 5 days
+    #   - Candidates who requested an interview reschedule
+    #   - Pending offer letters expiring within 48 hours
     now = timezone.now()
     five_days_ago = now - timezone.timedelta(days=5)
 
@@ -387,7 +408,11 @@ def company_dashboard(request):
     for i in interns_qs.filter(is_active=True, application_deadline__gte=today):
         active_postings_list.append({"id": i.id, "title": i.title, "type": "intern", "full_type": "Internship"})
 
-    # AI Talent Match Recommendations across active postings (Carousel Feed)
+    # -------------------------------------------------------------------------
+    # 4. Proactive AI Talent Matching & Candidate Sourcing
+    # -------------------------------------------------------------------------
+    # Uses hybrid recommendation engine to match candidate skillsets, experience level,
+    # and role titles with the company's active openings. Excludes already-applied candidates.
     recommended_candidates = []
     active_postings_count = active_jobs + active_interns
     try:
