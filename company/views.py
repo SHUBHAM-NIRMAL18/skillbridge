@@ -1135,7 +1135,18 @@ def applicant_detail_partial(request, pk: int):
 @login_required(login_url="accounts:login")
 def candidate_quickview(request, pk: int):
     """
-    Renders the quickview partial for an AI-recommended candidate.
+    AJAX Endpoint: Renders the candidate snapshot partial for the offcanvas drawer.
+    Allows recruiters to inspect a candidate's background before they have applied.
+
+    Args:
+        request: Authenticated HttpRequest belonging to a company user.
+        pk (int): Primary key of the candidate's Profile model.
+
+    Returns:
+        JsonResponse:
+            - ok (bool): Success status.
+            - html (str): Rendered HTML string of _candidate_quickview.html.
+            - title (str): Candidate's full display name.
     """
     if getattr(request.user, "role", None) != getattr(request.user, "ROLE_COMPANY", "company") or not hasattr(request.user, "company_profile"):
         return JsonResponse({"ok": False, "error": "Company account required."}, status=403)
@@ -1164,7 +1175,21 @@ def candidate_quickview(request, pk: int):
 @require_POST
 def candidate_invite(request):
     """
-    Recruiter sends an invitation to an AI-matched candidate to apply for an active opening.
+    AJAX Endpoint: Dispatches an opportunity invitation to an AI-matched candidate.
+    Executes a dual-channel notification strategy:
+      1. In-App Notification: Dispatched via communications.services.notify_user
+         with direct link to the public posting detail page.
+      2. Direct Conversation Message: Creates or reuses a Conversation thread between
+         the candidate and company, appending a polite invitation message and custom note.
+
+    POST Parameters:
+        candidate_id (int): ID of candidate Profile.
+        post_id (int): ID of active JobPost or InternshipPost.
+        post_type (str): 'job' or 'intern'.
+        note (str, optional): Custom message from recruiter.
+
+    Returns:
+        JsonResponse: {ok: bool, message: str, candidate_id: int}
     """
     if getattr(request.user, "role", None) != getattr(request.user, "ROLE_COMPANY", "company") or not hasattr(request.user, "company_profile"):
         return JsonResponse({"ok": False, "error": "Company account required."}, status=403)
@@ -1455,7 +1480,12 @@ import csv
 @login_required(login_url="accounts:login")
 def export_applicants_csv(request):
     """
-    Exports all candidate applications for this company as a downloadable CSV.
+    Exports all candidate applications received by this company to a CSV file.
+    Includes candidate contact information, application status, target position,
+    timestamps, and tokenized skillsets for external reporting and applicant tracking.
+
+    Returns:
+        HttpResponse: text/csv attachment with formatted filename.
     """
     if getattr(request.user, "role", None) != getattr(request.user, "ROLE_COMPANY", "company") or not hasattr(request.user, "company_profile"):
         return HttpResponseForbidden("Company account required.")
