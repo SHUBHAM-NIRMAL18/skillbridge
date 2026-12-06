@@ -45,11 +45,20 @@ def get_spendable_balance(company) -> int:
 
 
 @transaction.atomic
-def grant_credits(company, amount: int, *, source: str, note: str = "", expires_in_days=None, meta=None):
+def grant_credits(company, amount: int, *, source: str, note: str = "", expires_in_days=None, meta=None, idempotency_key: str = None):
     if amount < 0:
         raise ValueError("grant amount must be non-negative")
 
     wallet = _get_or_create_wallet(company, for_update=True)
+
+    if idempotency_key:
+        existing = (
+            WalletTransaction.objects
+            .filter(company=company, idempotency_key=idempotency_key, txn_type=TxnType.GRANT)
+            .first()
+        )
+        if existing:
+            return None
 
     expires_at = None
     if expires_in_days:
@@ -77,6 +86,7 @@ def grant_credits(company, amount: int, *, source: str, note: str = "", expires_
         balance_after=wallet.balance_credits,
         reason=note or f"{source} grant",
         meta=meta or {},
+        idempotency_key=idempotency_key,
     )
     return batch
 
@@ -178,6 +188,8 @@ def create_order(company, qty: int, method: str) -> Order:
 
 @transaction.atomic
 def finalize_paid_order(order: Order, *, provider_ref: str, amount_paisa: int, payload: dict):
+    # Lock the Order row before checking status to prevent concurrent double-crediting
+    order = Order.objects.select_for_update().get(pk=order.pk)
     if order.status == OrderStatus.PAID:
         return order
     if int(amount_paisa) != int(order.total_paisa):
@@ -198,7 +210,13 @@ def finalize_paid_order(order: Order, *, provider_ref: str, amount_paisa: int, p
     payment.verified_at = timezone.now()
     payment.save()
 
-    grant_credits(order.company, order.credits_qty, source=CreditSource.TOPUP, note=f"Order {order.code}")
+    grant_credits(
+        order.company,
+        order.credits_qty,
+        source=CreditSource.TOPUP,
+        note=f"Order {order.code}",
+        idempotency_key=f"order-paid:{order.code}",
+    )
     return order
 
 
