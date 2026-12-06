@@ -118,3 +118,213 @@ class BankPaymentReceiptTests(TestCase):
         self.assertEqual(payment.status, PaymentStatus.COMPLETED)
         self.assertEqual(self.order.status, OrderStatus.PAID)
         self.assertEqual(self.wallet.balance_credits, 100)
+
+
+class KhaltiAndFinalizeIdempotencyTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(
+            username="khaltico",
+            email="khaltico@example.com",
+            password="Password123!",
+            role="company",
+        )
+        self.company = CompanyProfile.objects.create(
+            user=self.user,
+            first_name="Khalti",
+            last_name="Corp",
+            industry="IT",
+            founded_date=date(2020, 1, 1),
+            company_size="1-10",
+            about_company="About",
+            phone="9876543211",
+            province="Bagmati",
+            city="Kathmandu",
+            postal_code="44600",
+            current_address="KTM",
+        )
+        self.wallet = CompanyWallet.objects.get(company=self.company)
+        self.wallet.balance_credits = 0
+        self.wallet.save()
+        self.wallet.company.credit_batches.all().delete()
+        from membership.models import WalletTransaction
+        WalletTransaction.objects.filter(company=self.company).delete()
+
+        self.order = Order.objects.create(
+            code="ORD-KHALTI-001",
+            company=self.company,
+            credits_qty=50,
+            unit_price_paisa=1000,
+            discount_percent=0,
+            vat_percent=13,
+            subtotal_paisa=50000,
+            total_paisa=56500,
+            method=PayMethod.KHALTI,
+            status=OrderStatus.PENDING,
+        )
+        self.payment = Payment.objects.create(
+            order=self.order,
+            method=PayMethod.KHALTI,
+            status=PaymentStatus.INITIATED,
+            requested_amount_paisa=self.order.total_paisa,
+            provider_ref="pidx-test-001",
+        )
+
+    def test_finalize_paid_order_idempotent_with_stale_instance(self):
+        from membership.services import finalize_paid_order
+        from membership.models import WalletTransaction
+
+        stale_order_1 = Order.objects.get(pk=self.order.pk)
+        stale_order_2 = Order.objects.get(pk=self.order.pk)
+
+        finalize_paid_order(
+            stale_order_1,
+            provider_ref="pidx-test-001",
+            amount_paisa=self.order.total_paisa,
+            payload={"status": "Completed"},
+        )
+        # Second call with a stale in-memory Order(status=PENDING) must not double-credit
+        finalize_paid_order(
+            stale_order_2,
+            provider_ref="pidx-test-001",
+            amount_paisa=self.order.total_paisa,
+            payload={"status": "Completed"},
+        )
+
+        self.wallet.refresh_from_db()
+        self.assertEqual(self.wallet.balance_credits, 50)
+        self.assertEqual(
+            WalletTransaction.objects.filter(company=self.company, idempotency_key="order-paid:ORD-KHALTI-001").count(),
+            1,
+        )
+
+    def test_khalti_return_replay_does_not_double_credit(self):
+        from unittest.mock import patch
+
+        self.client.login(username="khaltico", password="Password123!")
+        lookup_payload = {
+            "pidx": "pidx-test-001",
+            "status": "Completed",
+            "total_amount": self.order.total_paisa,
+            "purchase_order_id": self.order.code,
+        }
+
+        with patch("membership.views.khalti_lookup", return_value=lookup_payload):
+            resp1 = self.client.get(reverse("membership:khalti_return"), {"pidx": "pidx-test-001"})
+            resp2 = self.client.get(reverse("membership:khalti_return"), {"pidx": "pidx-test-001"})
+
+        self.assertEqual(resp1.status_code, 302)
+        self.assertEqual(resp2.status_code, 302)
+        self.wallet.refresh_from_db()
+        self.assertEqual(self.wallet.balance_credits, 50)
+
+    def test_khalti_return_rejects_non_khalti_order(self):
+        from unittest.mock import patch
+
+        self.order.method = PayMethod.BANK
+        self.order.save(update_fields=["method"])
+
+        self.client.login(username="khaltico", password="Password123!")
+        lookup_payload = {
+            "pidx": "pidx-test-001",
+            "status": "Completed",
+            "total_amount": self.order.total_paisa,
+            "purchase_order_id": self.order.code,
+        }
+        with patch("membership.views.khalti_lookup", return_value=lookup_payload):
+            resp = self.client.get(reverse("membership:khalti_return"), {"pidx": "pidx-test-001"})
+
+        self.assertEqual(resp.status_code, 302)
+        self.order.refresh_from_db()
+        self.wallet.refresh_from_db()
+        self.assertEqual(self.order.status, OrderStatus.PENDING)
+        self.assertEqual(self.wallet.balance_credits, 0)
+
+    def test_khalti_return_non_company_user_no_500(self):
+        cand = User.objects.create_user(
+            username="canduser",
+            email="canduser@example.com",
+            password="Password123!",
+            role="candidate",
+        )
+        self.client.login(username="canduser", password="Password123!")
+        resp = self.client.get(reverse("membership:khalti_return"), {"pidx": "pidx-test-001"})
+        self.assertEqual(resp.status_code, 302)
+
+
+from django.test import TransactionTestCase
+
+
+class FinalizePaidOrderConcurrencyTests(TransactionTestCase):
+    def test_concurrent_finalize_paid_order_credits_only_once(self):
+        import threading
+        from django.db import connections
+        from membership.services import finalize_paid_order
+
+        user = User.objects.create_user(
+            username="raceco",
+            email="raceco@example.com",
+            password="Password123!",
+            role="company",
+        )
+        company = CompanyProfile.objects.create(
+            user=user,
+            first_name="Race",
+            last_name="Corp",
+            industry="IT",
+            founded_date=date(2020, 1, 1),
+            company_size="1-10",
+            about_company="About",
+            phone="9876543212",
+            province="Bagmati",
+            city="Kathmandu",
+            postal_code="44600",
+            current_address="KTM",
+        )
+        wallet = CompanyWallet.objects.get(company=company)
+        wallet.balance_credits = 0
+        wallet.save()
+        company.credit_batches.all().delete()
+
+        order = Order.objects.create(
+            code="ORD-RACE-001",
+            company=company,
+            credits_qty=75,
+            unit_price_paisa=1000,
+            discount_percent=0,
+            vat_percent=13,
+            subtotal_paisa=75000,
+            total_paisa=84750,
+            method=PayMethod.KHALTI,
+            status=OrderStatus.PENDING,
+        )
+
+        barrier = threading.Barrier(2)
+        errors = []
+
+        def worker():
+            try:
+                stale_order = Order.objects.get(pk=order.pk)
+                barrier.wait(timeout=5)
+                finalize_paid_order(
+                    stale_order,
+                    provider_ref="pidx-race-001",
+                    amount_paisa=order.total_paisa,
+                    payload={"status": "Completed"},
+                )
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                connections.close_all()
+
+        t1 = threading.Thread(target=worker)
+        t2 = threading.Thread(target=worker)
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+
+        self.assertEqual(errors, [])
+        wallet.refresh_from_db()
+        order.refresh_from_db()
+        self.assertEqual(order.status, OrderStatus.PAID)
+        self.assertEqual(wallet.balance_credits, 75)
