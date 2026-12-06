@@ -174,44 +174,63 @@ def checkout(request):
 # ------------------------
 @login_required
 def khalti_return(request):
+    company = getattr(request.user, "company_profile", None)
+    if not company:
+        messages.error(request, "Company account required.")
+        return redirect("accounts:login")
+
     pidx = request.GET.get("pidx")
     if not pidx:
         messages.error(request, "Missing Khalti reference.")
         return redirect(reverse("membership:home"))
 
     try:
-        # Resolve via PIDX → Payment → Order
-        payment = (Payment.objects.select_related("order")
-                   .filter(provider_ref=pidx).first())
-        order = payment.order if payment else None
-
+        # Perform external gateway lookup before acquiring database row locks
         data = khalti_lookup(pidx)
         status = data.get("status")
         total_amount = int(data.get("total_amount") or 0)
         poid = data.get("purchase_order_id")
 
-        if not order and poid:
-            order = Order.objects.filter(code=poid).first()
+        with transaction.atomic():
+            payment = (
+                Payment.objects.select_related("order")
+                .filter(provider_ref=pidx, method=PayMethod.KHALTI)
+                .first()
+            )
+            order_id = payment.order_id if payment else None
+            if not order_id and poid:
+                order_id = Order.objects.filter(code=poid).values_list("id", flat=True).first()
 
-        if not order:
-            messages.error(request, f"Order not found for reference PIDX={pidx}.")
-            return redirect(reverse("membership:home"))
+            if not order_id:
+                messages.error(request, "Order not found for this payment reference.")
+                return redirect(reverse("membership:home"))
 
-        # Ownership check
-        if getattr(order, "company_id", None) != getattr(request.user.company_profile, "id", None):
-            messages.error(request, "This payment does not belong to your account.")
-            return redirect(reverse("membership:home"))
+            # Lock the Order row for the duration of verification and credit granting
+            order = Order.objects.select_for_update().get(pk=order_id)
 
-        if status == "Completed" and total_amount == int(order.total_paisa):
-            finalize_paid_order(order, provider_ref=pidx, amount_paisa=order.total_paisa, payload=data)
-            messages.success(request, f"Payment received. {order.credits_qty} credits added.")
-        else:
-            order.status = OrderStatus.FAILED
-            order.save(update_fields=["status"])
-            msg = "Payment could not be verified."
-            if getattr(settings, "DEBUG", False):
-                msg += f" [status={status}, total={total_amount}, expected={order.total_paisa}]"
-            messages.error(request, msg)
+            # Ownership and gateway/order-code checks
+            if order.company_id != company.id:
+                messages.error(request, "This payment does not belong to your account.")
+                return redirect(reverse("membership:home"))
+
+            if order.method != PayMethod.KHALTI or (poid and poid != order.code):
+                messages.error(request, "Payment reference mismatch.")
+                return redirect(reverse("membership:home"))
+
+            if order.status == OrderStatus.PAID:
+                messages.info(request, "This payment has already been verified.")
+                return redirect(reverse("membership:home"))
+
+            if status == "Completed" and total_amount == int(order.total_paisa):
+                finalize_paid_order(order, provider_ref=pidx, amount_paisa=order.total_paisa, payload=data)
+                messages.success(request, f"Payment received. {order.credits_qty} credits added.")
+            else:
+                order.status = OrderStatus.FAILED
+                order.save(update_fields=["status"])
+                msg = "Payment could not be verified."
+                if getattr(settings, "DEBUG", False):
+                    msg += f" [status={status}, total={total_amount}, expected={order.total_paisa}]"
+                messages.error(request, msg)
 
     except Exception as e:
         msg = "Payment verification failed."
